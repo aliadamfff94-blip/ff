@@ -2,9 +2,9 @@
   "name": "mohamodali-kick-points-bot",
   "version": "1.0.0",
   "description": "Kick chat points bot connected to Supabase for MohamodAli_tm store",
-  "main": "bot.js",
+  "main": "Bot.js"
   "scripts": {
-    "start": "node bot.js"
+    "start": "node Bot.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.47.10",
