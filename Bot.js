@@ -2,7 +2,7 @@ const http = require('http');
 const WebSocket = require('ws');
 const { createClient } = require('@supabase/supabase-js');
 
-const KICK_CHANNEL = process.env.KICK_CHANNEL || 'MohamodAli_tm';
+const KICK_CHANNEL = process.env.KICK_CHANNEL || 'mohamodali-tm';
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://omciwbdgcmhkdqguycrf.supabase.co';
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_6HGYSLWnSRdb3gqoYkX3ug_c1hy0q0r';
 const POINTS_PER_CYCLE = Number(process.env.POINTS_PER_CYCLE || 2);
@@ -63,7 +63,7 @@ async function getChatroomId() {
   } catch (err) {
     console.error('Could not fetch chatroom ID automatically:', err.message);
   }
-  return null;
+  return 126525258;;
 }
 
 function connectChatWebSocket(chatroomId) {
