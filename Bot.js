@@ -1,31 +1,67 @@
 const http = require('http');
+const { URL } = require('url');
 const WebSocket = require('ws');
 const { createClient } = require('@supabase/supabase-js');
 
 const KICK_CHANNEL = process.env.KICK_CHANNEL || 'mohamodali-tm';
+const KICK_CHATROOM_ID = Number(process.env.KICK_CHATROOM_ID || 126525258);
+const PUSHER_APP_KEY = process.env.PUSHER_APP_KEY || '34bf7a0ff419a2a775b9';
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://omciwbdgcmhkdqguycrf.supabase.co';
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_6HGYSLWnSRdb3gqoYkX3ug_c1hy0q0r';
 const POINTS_PER_CYCLE = Number(process.env.POINTS_PER_CYCLE || 2);
 const DOUBLE_POINTS = process.env.DOUBLE_POINTS === 'true';
 const COOLDOWN_MS = 5 * 60 * 1000;
+const ACTIVE_WINDOW_MS = 30 * 60 * 1000;
+const IGNORED_BOTS = new Set(['botrix', 'kicklet', 'kickbot', 'nightbot', 'streamelements']);
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 const lastRewarded = new Map();
+const activeChatters = new Map();
+
+let wsStatus = 'Connecting...';
+let lastErrorMsg = '';
+let messagesSeen = 0;
 
 const PORT = process.env.PORT || 3000;
 http.createServer(async (req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   try {
-    const urlObj = new URL(req.url, `http://${req.headers.host}`);
-    if (urlObj.pathname === '/points') {
-      const u = (urlObj.searchParams.get('user') || '').replace(/^@/, '').trim().toLowerCase();
-      if (!u) return res.end('اكتب الأمر هكذا: !points');
-      const { data } = await supabase.from('store_users').select('points').eq('username', u).maybeSingle();
-      const pts = data ? (data.points || 0) : 0;
-      return res.end(`@${u} لديك ${pts} نقطة K في متجر MohamodAli_tm`);
+    const parsed = new URL(req.url, `http://localhost:${PORT}`);
+    if (parsed.pathname === '/points') {
+      const rawUser = (parsed.searchParams.get('user') || '').trim().replace(/^@/, '');
+      if (!rawUser) {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('اكتب اسمك بعد الأمر');
+      }
+      const key = rawUser.toLowerCase();
+      const { data, error } = await supabase
+        .from('store_users')
+        .select('points')
+        .eq('username', key)
+        .maybeSingle();
+
+      if (error) {
+        console.error('Points lookup error:', error.message);
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end(`@${rawUser} لديك 0 نقطة K في متجر MohamodAli_tm`);
+      }
+
+      const pts = data ? Number(data.points || 0) : 0;
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end(`@${rawUser} لديك ${pts} نقطة K في متجر MohamodAli_tm`);
     }
-  } catch (e) {}
-  res.end('MohamodAli_tm Kick Points Bot is running.');
+
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end(
+      `MohamodAli_tm Kick Points Bot is running.\n` +
+      `Chatroom: ${KICK_CHATROOM_ID}\n` +
+      `WebSocket: ${wsStatus}\n` +
+      `Messages seen: ${messagesSeen}\n` +
+      (lastErrorMsg ? `Last error: ${lastErrorMsg}\n` : '')
+    );
+  } catch (err) {
+    res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Server error');
+  }
 }).listen(PORT, () => {
   console.log(`HTTP server listening on port ${PORT}`);
 });
@@ -34,80 +70,155 @@ async function awardPoints(kickUsername, amount) {
   const clean = String(kickUsername || '').trim();
   if (!clean) return;
   const key = clean.toLowerCase();
+  if (IGNORED_BOTS.has(key)) return;
 
   try {
-    const { data: existing } = await supabase
+    const { data: existing, error: selErr } = await supabase
       .from('store_users')
       .select('username, display_name, points')
       .eq('username', key)
       .maybeSingle();
 
-    const currentPts = existing ? (existing.points || 0) : 0;
+    if (selErr) {
+      lastErrorMsg = selErr.message;
+      console.error('Supabase select error:', selErr.message);
+      return;
+    }
+
+    const currentPts = existing ? Number(existing.points || 0) : 0;
     const newPts = currentPts + amount;
 
-    await supabase.from('store_users').upsert({
+    const { error: upErr } = await supabase.from('store_users').upsert({
       username: key,
       display_name: existing && existing.display_name ? existing.display_name : clean,
       provider: 'Kick',
       points: newPts
     }, { onConflict: 'username' });
 
+    if (upErr) {
+      lastErrorMsg = upErr.message;
+      console.error('Supabase upsert error:', upErr.message);
+      return;
+    }
+
     console.log(`[+] Awarded +${amount} K to ${clean} (Total: ${newPts})`);
   } catch (err) {
+    lastErrorMsg = err.message;
     console.error('Supabase error:', err.message);
   }
 }
 
 async function getChatroomId() {
-  if (process.env.KICK_CHATROOM_ID) {
-    return Number(process.env.KICK_CHATROOM_ID);
+  if (KICK_CHATROOM_ID) return KICK_CHATROOM_ID;
+  try {
+    const res = await fetch(`https://kick.com/api/v2/channels/${encodeURIComponent(KICK_CHANNEL)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (data && data.chatroom && data.chatroom.id) {
+      return data.chatroom.id;
+    }
+  } catch (err) {
+    console.error('Could not fetch chatroom ID automatically:', err.message);
   }
   return 126525258;
 }
 
 function connectChatWebSocket(chatroomId) {
-  const wsUrl = 'wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0-rc2&flash=false';
-  const ws = new WebSocket(wsUrl);
+  const wsUrl = `wss://ws-us2.pusher.com/app/${PUSHER_APP_KEY}?protocol=7&client=js&version=8.4.0&flash=false`;
+  const ws = new WebSocket(wsUrl, {
+    headers: {
+      Origin: 'https://kick.com',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+    }
+  });
+
+  let pingTimer = null;
 
   ws.on('open', () => {
+    wsStatus = 'Connected (waiting subscription)';
     console.log(`Connected to Kick Pusher for chatroom ${chatroomId}`);
-    ws.send(JSON.stringify({
-      event: 'pusher:subscribe',
-      data: { auth: '', channel: `chatrooms.${chatroomId}.v2` }
-    }));
+    pingTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ event: 'pusher:ping', data: {} }));
+      }
+    }, 30000);
   });
 
   ws.on('message', async (raw) => {
     try {
       const msg = JSON.parse(raw.toString());
-      if (msg.event === 'App\\Events\\ChatMessageEvent') {
-        const payload = JSON.parse(msg.data);
-        const sender = payload.sender && payload.sender.username;
-        const content = (payload.content || '').trim().toLowerCase();
+
+      if (msg.event === 'pusher:connection_established') {
+        ws.send(JSON.stringify({
+          event: 'pusher:subscribe',
+          data: { auth: '', channel: `chatrooms.${chatroomId}.v2` }
+        }));
+      } else if (msg.event === 'pusher_internal:subscription_succeeded') {
+        wsStatus = 'Subscribed & Listening';
+        lastErrorMsg = '';
+        console.log(`Subscribed to chatrooms.${chatroomId}.v2`);
+      } else if (msg.event === 'pusher:ping') {
+        ws.send(JSON.stringify({ event: 'pusher:pong', data: {} }));
+      } else if (msg.event === 'pusher:error') {
+        lastErrorMsg = typeof msg.data === 'string' ? msg.data : JSON.stringify(msg.data);
+        wsStatus = `Pusher Error: ${lastErrorMsg}`;
+        console.error('Pusher error:', lastErrorMsg);
+      } else if (msg.event === 'App\\Events\\ChatMessageEvent' || msg.event === 'App\\Events\\ChatMessageSentEvent') {
+        messagesSeen++;
+        const payload = typeof msg.data === 'string' ? JSON.parse(msg.data) : msg.data;
+        const sender = payload && payload.sender && payload.sender.username;
+        const content = ((payload && payload.content) || '').trim().toLowerCase();
         if (!sender) return;
 
+        const key = sender.toLowerCase();
+        if (IGNORED_BOTS.has(key)) return;
+
         const now = Date.now();
-        const prev = lastRewarded.get(sender.toLowerCase()) || 0;
+        activeChatters.set(key, { display: sender, lastSeen: now });
+
+        const prev = lastRewarded.get(key) || 0;
         const isClaim = content.startsWith('!claim');
 
         if (now - prev >= COOLDOWN_MS || (isClaim && now - prev >= 60 * 1000)) {
-          lastRewarded.set(sender.toLowerCase(), now);
+          lastRewarded.set(key, now);
           const amt = DOUBLE_POINTS ? POINTS_PER_CYCLE * 2 : POINTS_PER_CYCLE;
           await awardPoints(sender, amt);
         }
       }
-    } catch (e) {}
+    } catch (e) {
+      console.error('Message parse error:', e.message);
+    }
   });
 
-  ws.on('close', () => {
-    console.log('WebSocket closed, reconnecting in 5s...');
+  ws.on('close', (code, reason) => {
+    if (pingTimer) clearInterval(pingTimer);
+    wsStatus = `Closed (${code})`;
+    console.log(`WebSocket closed (${code} ${reason || ''}), reconnecting in 5s...`);
     setTimeout(() => connectChatWebSocket(chatroomId), 5000);
   });
 
   ws.on('error', (err) => {
+    lastErrorMsg = err.message;
+    wsStatus = `Error: ${err.message}`;
     console.error('WebSocket error:', err.message);
   });
 }
+
+setInterval(async () => {
+  const now = Date.now();
+  const amt = DOUBLE_POINTS ? POINTS_PER_CYCLE * 2 : POINTS_PER_CYCLE;
+  for (const [key, info] of activeChatters.entries()) {
+    if (now - info.lastSeen > ACTIVE_WINDOW_MS) {
+      activeChatters.delete(key);
+      continue;
+    }
+    const prev = lastRewarded.get(key) || 0;
+    if (now - prev >= COOLDOWN_MS) {
+      lastRewarded.set(key, now);
+      await awardPoints(info.display, amt);
+    }
+  }
+}, 60 * 1000);
 
 (async () => {
   const chatroomId = await getChatroomId();
