@@ -7,15 +7,24 @@ const SUPABASE_URL = process.env.SUPABASE_URL || 'https://omciwbdgcmhkdqguycrf.s
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_6HGYSLWnSRdb3gqoYkX3ug_c1hy0q0r';
 const POINTS_PER_CYCLE = Number(process.env.POINTS_PER_CYCLE || 2);
 const DOUBLE_POINTS = process.env.DOUBLE_POINTS === 'true';
-const COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes per active chatter
+const COOLDOWN_MS = 5 * 60 * 1000;
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 const lastRewarded = new Map();
 
-// Keep-alive HTTP server for Render
 const PORT = process.env.PORT || 3000;
-http.createServer((req, res) => {
+http.createServer(async (req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  try {
+    const urlObj = new URL(req.url, `http://${req.headers.host}`);
+    if (urlObj.pathname === '/points') {
+      const u = (urlObj.searchParams.get('user') || '').replace(/^@/, '').trim().toLowerCase();
+      if (!u) return res.end('اكتب الأمر هكذا: !points');
+      const { data } = await supabase.from('store_users').select('points').eq('username', u).maybeSingle();
+      const pts = data ? (data.points || 0) : 0;
+      return res.end(`@${u} لديك ${pts} نقطة K في متجر MohamodAli_tm`);
+    }
+  } catch (e) {}
   res.end('MohamodAli_tm Kick Points Bot is running.');
 }).listen(PORT, () => {
   console.log(`HTTP server listening on port ${PORT}`);
@@ -53,17 +62,7 @@ async function getChatroomId() {
   if (process.env.KICK_CHATROOM_ID) {
     return Number(process.env.KICK_CHATROOM_ID);
   }
-  try {
-    const res = await fetch(`https://kick.com/api/v2/channels/${encodeURIComponent(KICK_CHANNEL)}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    if (data && data.chatroom && data.chatroom.id) {
-      return data.chatroom.id;
-    }
-  } catch (err) {
-    console.error('Could not fetch chatroom ID automatically:', err.message);
-  }
-  return 126525258;;
+  return 126525258;
 }
 
 function connectChatWebSocket(chatroomId) {
@@ -112,9 +111,5 @@ function connectChatWebSocket(chatroomId) {
 
 (async () => {
   const chatroomId = await getChatroomId();
-  if (!chatroomId) {
-    console.log('Set KICK_CHATROOM_ID in Render Environment Variables if Kick blocks automatic lookup.');
-    return;
-  }
   connectChatWebSocket(chatroomId);
 })();
