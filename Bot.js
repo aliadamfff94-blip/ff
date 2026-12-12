@@ -10,8 +10,8 @@ const SUPABASE_URL = process.env.SUPABASE_URL || 'https://omciwbdgcmhkdqguycrf.s
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_6HGYSLWnSRdb3gqoYkX3ug_c1hy0q0r';
 const POINTS_PER_CYCLE = Number(process.env.POINTS_PER_CYCLE || 2);
 const DOUBLE_POINTS = process.env.DOUBLE_POINTS === 'true';
-const COOLDOWN_MS = 5 * 60 * 1000;
-const ACTIVE_WINDOW_MS = 30 * 60 * 1000;
+const COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
+const ACTIVE_WINDOW_MS = 30 * 60 * 1000; // Stay active 30 min after last message (only while LIVE)
 const IGNORED_BOTS = new Set(['botrix', 'kicklet', 'kickbot', 'nightbot', 'streamelements']);
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
@@ -21,6 +21,9 @@ const activeChatters = new Map();
 let wsStatus = 'Connecting...';
 let lastErrorMsg = '';
 let messagesSeen = 0;
+let isStreamLive = false;
+let liveCheckInfo = 'Checking...';
+let kickChannelId = null;
 
 const PORT = process.env.PORT || 3000;
 http.createServer(async (req, res) => {
@@ -42,18 +45,19 @@ http.createServer(async (req, res) => {
       if (error) {
         console.error('Points lookup error:', error.message);
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-        return res.end(`@${rawUser} لديك 0 نقطة K في متجر MohamodAli_tm`);
+        return res.end(`@${rawUser} لديك 0 نقطة K في متجر MohammedAli_tm`);
       }
 
       const pts = data ? Number(data.points || 0) : 0;
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-      return res.end(`@${rawUser} لديك ${pts} نقطة K في متجر MohamodAli_tm`);
+      return res.end(`@${rawUser} لديك ${pts} نقطة K في متجر MohammedAli_tm`);
     }
 
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end(
-      `MohamodAli_tm Kick Points Bot is running.\n` +
+      `MohammedAli_tm Kick Points Bot is running.\n` +
       `Chatroom: ${KICK_CHATROOM_ID}\n` +
+      `Stream Live: ${isStreamLive ? 'YES (LIVE)' : 'NO (OFFLINE)'} (${liveCheckInfo})\n` +
       `WebSocket: ${wsStatus}\n` +
       `Messages seen: ${messagesSeen}\n` +
       (lastErrorMsg ? `Last error: ${lastErrorMsg}\n` : '')
@@ -66,7 +70,35 @@ http.createServer(async (req, res) => {
   console.log(`HTTP server listening on port ${PORT}`);
 });
 
+async function checkStreamLive() {
+  try {
+    const res = await fetch(`https://kick.com/api/v2/channels/${encodeURIComponent(KICK_CHANNEL)}`, {
+      headers: {
+        'Accept': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+        'Referer': 'https://kick.com/'
+      }
+    });
+    if (!res.ok) {
+      liveCheckInfo = `HTTP ${res.status}`;
+      return isStreamLive;
+    }
+    const data = await res.json();
+    if (data && data.id) kickChannelId = data.id;
+    isStreamLive = Boolean(data && data.livestream);
+    liveCheckInfo = isStreamLive ? 'API: LIVE' : 'API: OFFLINE';
+    if (!isStreamLive) {
+      activeChatters.clear();
+    }
+    return isStreamLive;
+  } catch (err) {
+    liveCheckInfo = `Err: ${err.message}`;
+    return isStreamLive;
+  }
+}
+
 async function awardPoints(kickUsername, amount) {
+  if (!isStreamLive) return;
   const clean = String(kickUsername || '').trim();
   if (!clean) return;
   const key = clean.toLowerCase();
@@ -153,12 +185,27 @@ function connectChatWebSocket(chatroomId) {
           event: 'pusher:subscribe',
           data: { auth: '', channel: `chatrooms.${chatroomId}.v2` }
         }));
+        if (kickChannelId) {
+          ws.send(JSON.stringify({
+            event: 'pusher:subscribe',
+            data: { auth: '', channel: `channel.${kickChannelId}` }
+          }));
+        }
       } else if (msg.event === 'pusher_internal:subscription_succeeded') {
         wsStatus = 'Subscribed & Listening';
         lastErrorMsg = '';
-        console.log(`Subscribed to chatrooms.${chatroomId}.v2`);
+        console.log(`Subscribed to ${msg.channel || 'chatroom'}`);
       } else if (msg.event === 'pusher:ping') {
         ws.send(JSON.stringify({ event: 'pusher:pong', data: {} }));
+      } else if (msg.event === 'App\\Events\\StreamerIsLive') {
+        isStreamLive = true;
+        liveCheckInfo = 'Pusher: LIVE';
+        console.log('[LIVE] Stream started!');
+      } else if (msg.event === 'App\\Events\\StopStreamBroadcast') {
+        isStreamLive = false;
+        liveCheckInfo = 'Pusher: OFFLINE';
+        activeChatters.clear();
+        console.log('[OFFLINE] Stream ended!');
       } else if (msg.event === 'pusher:error') {
         lastErrorMsg = typeof msg.data === 'string' ? msg.data : JSON.stringify(msg.data);
         wsStatus = `Pusher Error: ${lastErrorMsg}`;
@@ -170,6 +217,10 @@ function connectChatWebSocket(chatroomId) {
         const content = ((payload && payload.content) || '').trim().toLowerCase();
         if (!sender) return;
 
+        // Only award points when stream is LIVE, and ignore bot commands (like !نقاطي)
+        if (!isStreamLive) return;
+        if (content.startsWith('!')) return;
+
         const key = sender.toLowerCase();
         if (IGNORED_BOTS.has(key)) return;
 
@@ -177,9 +228,7 @@ function connectChatWebSocket(chatroomId) {
         activeChatters.set(key, { display: sender, lastSeen: now });
 
         const prev = lastRewarded.get(key) || 0;
-        const isClaim = content.startsWith('!claim');
-
-        if (now - prev >= COOLDOWN_MS || (isClaim && now - prev >= 60 * 1000)) {
+        if (now - prev >= COOLDOWN_MS) {
           lastRewarded.set(key, now);
           const amt = DOUBLE_POINTS ? POINTS_PER_CYCLE * 2 : POINTS_PER_CYCLE;
           await awardPoints(sender, amt);
@@ -204,7 +253,10 @@ function connectChatWebSocket(chatroomId) {
   });
 }
 
+// Check stream status & award passive points every 60s ONLY while LIVE
 setInterval(async () => {
+  await checkStreamLive();
+  if (!isStreamLive) return;
   const now = Date.now();
   const amt = DOUBLE_POINTS ? POINTS_PER_CYCLE * 2 : POINTS_PER_CYCLE;
   for (const [key, info] of activeChatters.entries()) {
@@ -221,6 +273,7 @@ setInterval(async () => {
 }, 60 * 1000);
 
 (async () => {
+  await checkStreamLive();
   const chatroomId = await getChatroomId();
   connectChatWebSocket(chatroomId);
 })();
