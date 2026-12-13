@@ -7,7 +7,11 @@ const KICK_CHANNEL = process.env.KICK_CHANNEL || 'mohamodali-tm';
 const KICK_CHATROOM_ID = Number(process.env.KICK_CHATROOM_ID || 126525258);
 const PUSHER_APP_KEY = process.env.PUSHER_APP_KEY || '34bf7a0ff419a2a775b9';
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://omciwbdgcmhkdqguycrf.supabase.co';
-const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_6HGYSLWnSRdb3gqoYkX3ug_c1hy0q0r';
+const SUPABASE_KEY = process.env.SUPABASE_KEY;
+if (!SUPABASE_KEY || SUPABASE_KEY.startsWith('sb_publishable_')) {
+  console.error('FATAL: SUPABASE_KEY must be a secret/service_role key');
+  process.exit(1);
+}
 const KING_EMAIL = (process.env.KING_EMAIL || 'aliadamfff94@gmail.com').toLowerCase();
 const POINTS_PER_CYCLE = Number(process.env.POINTS_PER_CYCLE || 2);
 const DOUBLE_POINTS = process.env.DOUBLE_POINTS === 'true';
@@ -45,7 +49,7 @@ http.createServer(async (req, res) => {
       if (token) {
         try {
           const { data: uData } = await supabase.auth.getUser(token);
-          if (uData && uData.user && (uData.user.email || '').toLowerCase() === KING_EMAIL) {
+          if (uData && uData.user && uData.user.email_confirmed_at && (uData.user.email || '').toLowerCase() === KING_EMAIL) {
             isAuthorizedKing = true;
           }
         } catch (e) {}
@@ -143,35 +147,19 @@ async function awardPoints(kickUsername, amount) {
   if (IGNORED_BOTS.has(key)) return;
 
   try {
-    const { data: existing, error: selErr } = await supabase
-      .from('store_users')
-      .select('username, display_name, points')
-      .eq('username', key)
-      .maybeSingle();
+    const { data, error } = await supabase.rpc('bot_award_points', {
+      p_kick_username: clean,
+      p_amount: amount
+    });
 
-    if (selErr) {
-      lastErrorMsg = selErr.message;
-      console.error('Supabase select error:', selErr.message);
+    if (error) {
+      lastErrorMsg = error.message;
+      console.error('Supabase bot_award_points error:', error.message);
       return;
     }
 
-    const currentPts = existing ? Number(existing.points || 0) : 0;
-    const newPts = currentPts + amount;
-
-    const { error: upErr } = await supabase.from('store_users').upsert({
-      username: key,
-      display_name: existing && existing.display_name ? existing.display_name : clean,
-      provider: 'Kick',
-      points: newPts
-    }, { onConflict: 'username' });
-
-    if (upErr) {
-      lastErrorMsg = upErr.message;
-      console.error('Supabase upsert error:', upErr.message);
-      return;
-    }
-
-    console.log(`[+] Awarded +${amount} K to ${clean} (Total: ${newPts})`);
+    const total = data && data.points !== undefined ? data.points : '?';
+    console.log(`[+] Awarded +${amount} K to ${clean} (Total: ${total})`);
   } catch (err) {
     lastErrorMsg = err.message;
     console.error('Supabase error:', err.message);
@@ -276,6 +264,27 @@ function connectChatWebSocket(chatroomId) {
           liveCheckInfo = `Chat: OFFLINE (by ${sender})`;
           activeChatters.clear();
           console.log(`[CHAT] Stream set to OFFLINE by ${sender}`);
+          return;
+        }
+
+        // Handle !link CODE / !ربط CODE anytime (even offline) to verify Kick account ownership
+        if (content.startsWith('!link ') || content.startsWith('!ربط ')) {
+          const linkCode = content.split(/\s+/)[1] ? content.split(/\s+/)[1].trim().toUpperCase() : '';
+          if (linkCode) {
+            try {
+              const { error: linkErr } = await supabase.rpc('bot_verify_kick_link', {
+                p_code: linkCode,
+                p_kick_username: sender
+              });
+              if (linkErr) {
+                console.error('[LINK] Failed:', linkErr.message);
+              } else {
+                console.log(`[LINK] Linked Kick user ${sender} with code ${linkCode}`);
+              }
+            } catch (e) {
+              console.error('[LINK] Error:', e.message);
+            }
+          }
           return;
         }
 
