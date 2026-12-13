@@ -8,7 +8,7 @@ const KICK_CHATROOM_ID = Number(process.env.KICK_CHATROOM_ID || 126525258);
 const PUSHER_APP_KEY = process.env.PUSHER_APP_KEY || '34bf7a0ff419a2a775b9';
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://omciwbdgcmhkdqguycrf.supabase.co';
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_6HGYSLWnSRdb3gqoYkX3ug_c1hy0q0r';
-const ADMIN_KEY = process.env.ADMIN_KEY || 'ali_king_2026';
+const KING_EMAIL = (process.env.KING_EMAIL || 'aliadamfff94@gmail.com').toLowerCase();
 const POINTS_PER_CYCLE = Number(process.env.POINTS_PER_CYCLE || 2);
 const DOUBLE_POINTS = process.env.DOUBLE_POINTS === 'true';
 const COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
@@ -30,6 +30,7 @@ const PORT = process.env.PORT || 3000;
 http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     return res.end();
@@ -38,8 +39,18 @@ http.createServer(async (req, res) => {
   try {
     const parsed = new URL(req.url, `http://localhost:${PORT}`);
     if (parsed.pathname === '/set-live') {
-      const key = parsed.searchParams.get('key') || '';
-      if (key !== ADMIN_KEY) {
+      const authHeader = req.headers.authorization || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      let isAuthorizedKing = false;
+      if (token) {
+        try {
+          const { data: uData } = await supabase.auth.getUser(token);
+          if (uData && uData.user && (uData.user.email || '').toLowerCase() === KING_EMAIL) {
+            isAuthorizedKing = true;
+          }
+        } catch (e) {}
+      }
+      if (!isAuthorizedKing) {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
       }
